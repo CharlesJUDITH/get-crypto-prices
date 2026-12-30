@@ -14,10 +14,15 @@ import redis.asyncio as redis
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
+from pydantic import BaseModel, Field
 from redis.exceptions import RedisError
+from starlette.routing import Route
 
-VERSION = "0.0.14"
+VERSION = "0.0.15"
 
 REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
@@ -47,6 +52,8 @@ LOCK_EXPIRATION_TIME = 25
 # CoinGecko allows up to 250 ids per request
 BATCH_SIZE = 100
 MAX_SYMBOLS = 1000
+# Goes into a URL path, so no slashes and not only dots
+COIN_ID = r"^[\w.-]*\w[\w.-]*$"
 
 logging.basicConfig(level=logging.INFO)
 # httpx logs every request URL at INFO
@@ -82,7 +89,15 @@ async def lifespan(app: FastAPI):
         socket_timeout=2,
     )
     app.state.http = httpx.AsyncClient(timeout=10)
-    yield
+    app.state.mcp = mcp.streamable_http_app(
+        # Requests from one client can reach different workers, so no session is kept
+        stateless_http=True,
+        json_response=True,
+        # The API is public and served under any host name. Browsers are still refused, by their Origin header.
+        transport_security=TransportSecuritySettings(validate_host=False),
+    )
+    async with mcp.session_manager.run():
+        yield
     await app.state.http.aclose()
     await app.state.redis.aclose()
 
@@ -283,6 +298,46 @@ async def refresh_prices(ids: list[str], currency: str) -> tuple[dict[str, dict]
     return prices, failed
 
 
+async def get_prices(symbols: list[str], currency: str) -> tuple[dict[str, dict], list[str]]:
+    """Get prices by id, and the ids that no source could answer for."""
+    ids = list(dict.fromkeys(s.strip() for s in symbols if s.strip()))
+    currency = currency.strip().lower()
+    if not ids:
+        raise HTTPException(status_code=400, detail="No symbols provided")
+    if len(ids) > MAX_SYMBOLS:
+        raise HTTPException(status_code=400, detail=f"Too many symbols requested (max {MAX_SYMBOLS})")
+
+    entries = dict(zip(ids, await cache_get([price_key(i, currency) for i in ids])))
+    prices = {i: {**e["data"], "stale": False} for i, e in entries.items() if is_fresh(e)}
+
+    unavailable = []
+    if missing := [i for i in ids if i not in prices]:
+        claimed = await claim([price_key(i, currency) for i in missing])
+        try:
+            found, failed = await refresh_prices([i for i in missing if price_key(i, currency) in claimed], currency)
+        finally:
+            await release(claimed)
+
+        # Only wait once our own keys are released, so that two requests can't wait for each other
+        if others := [i for i in missing if price_key(i, currency) not in claimed]:
+            waited = await wait_for([price_key(i, currency) for i in others])
+            found.update({i: waited[price_key(i, currency)] for i in others if price_key(i, currency) in waited})
+            retried, still_failed = await refresh_prices([i for i in others if i not in found], currency)
+            found.update(retried)
+            failed += still_failed
+
+        prices.update({i: {**price, "stale": False} for i, price in found.items()})
+        for i in failed:
+            if entries[i]:
+                prices[i] = {**entries[i]["data"], "stale": True}
+            else:
+                unavailable.append(i)
+
+    if unavailable and not prices:
+        raise HTTPException(status_code=503, detail="No price source is available")
+    return {i: prices[i] for i in ids if i in prices}, unavailable
+
+
 @app.get("/", include_in_schema=False)
 async def home(request: Request):
     return templates.TemplateResponse(request, "index.html", {"app_name": app.title})
@@ -334,45 +389,11 @@ async def get_crypto_prices(
     ],
     currency: Annotated[str, Query(description="Currency of the prices, such as usd, eur or btc")] = "usd",
 ):
-    ids = list(dict.fromkeys(s.strip() for s in symbols.split(",") if s.strip()))
-    currency = currency.strip().lower()
-    if not ids:
-        raise HTTPException(status_code=400, detail="No symbols provided")
-    if len(ids) > MAX_SYMBOLS:
-        raise HTTPException(status_code=400, detail=f"Too many symbols requested (max {MAX_SYMBOLS})")
-
-    entries = dict(zip(ids, await cache_get([price_key(i, currency) for i in ids])))
-    prices = {i: {**e["data"], "stale": False} for i, e in entries.items() if is_fresh(e)}
-
-    unavailable = []
-    if missing := [i for i in ids if i not in prices]:
-        claimed = await claim([price_key(i, currency) for i in missing])
-        try:
-            found, failed = await refresh_prices([i for i in missing if price_key(i, currency) in claimed], currency)
-        finally:
-            await release(claimed)
-
-        # Only wait once our own keys are released, so that two requests can't wait for each other
-        if others := [i for i in missing if price_key(i, currency) not in claimed]:
-            waited = await wait_for([price_key(i, currency) for i in others])
-            found.update({i: waited[price_key(i, currency)] for i in others if price_key(i, currency) in waited})
-            retried, still_failed = await refresh_prices([i for i in others if i not in found], currency)
-            found.update(retried)
-            failed += still_failed
-
-        prices.update({i: {**price, "stale": False} for i, price in found.items()})
-        for i in failed:
-            if entries[i]:
-                prices[i] = {**entries[i]["data"], "stale": True}
-            else:
-                unavailable.append(i)
-
+    prices, unavailable = await get_prices(symbols.split(","), currency)
     if unavailable:
-        if not prices:
-            raise HTTPException(status_code=503, detail="No price source is available")
         # Ids come from the query string, so percent-encode anything unsafe in a header
         response.headers["X-Unavailable-Symbols"] = quote(",".join(unavailable), safe=",")
-    return {i: prices[i] for i in ids if i in prices}
+    return prices
 
 
 @app.get(
@@ -423,7 +444,7 @@ async def get_crypto_symbols():
 )
 async def get_price_history(
     symbol: Annotated[
-        str, Query(pattern=r"^[\w.-]*\w[\w.-]*$", max_length=128, description="One CoinGecko id", examples=["cosmos"])
+        str, Query(pattern=COIN_ID, max_length=128, description="One CoinGecko id", examples=["cosmos"])
     ],
     currency: Annotated[str, Query(max_length=16, description="Currency of the prices, such as usd, eur or btc")] = "usd",
     days: Annotated[int, Query(ge=1, le=365)] = 7,
@@ -451,6 +472,98 @@ async def health_check():
     return {"status": "healthy", "redis": "connected"}
 
 
+# The same data as MCP tools, at /mcp
+
+MAX_HISTORY_POINTS = 50
+
+mcp = MCPServer(
+    "crypto-prices",
+    version=VERSION,
+    instructions=(
+        "Cryptocurrency prices. Coins are identified by CoinGecko id (cosmos), not by ticker (ATOM): "
+        "use search_coins first unless you know the id. Prices can be a few minutes old: last_updated is the time "
+        "of the price. When stale is true, tell the user that this is the last known price."
+    ),
+)
+READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=True)
+Currency = Annotated[str, Field(max_length=16, description="Currency of the prices, such as usd, eur or btc")]
+
+
+class McpEndpoint:
+    async def __call__(self, scope, receive, send):
+        await app.state.mcp(scope, receive, send)
+
+
+app.router.routes.append(Route("/mcp", endpoint=McpEndpoint()))
+
+
+@asynccontextmanager
+async def tool_errors():
+    """Give the agent the reason of an expected failure."""
+    try:
+        yield
+    except HTTPException as e:
+        raise ToolError(e.detail) from e
+    except RedisError as e:
+        logger.error("Redis error: %s", e)
+        raise ToolError("Cache unavailable") from e
+
+
+@mcp.tool(name="search_coins", annotations=READ_ONLY)
+async def search_coins_tool(
+    query: Annotated[str, Field(min_length=1, max_length=64, description="Ticker or name, such as atom")],
+    limit: Annotated[int, Field(ge=1, le=25)] = 5,
+) -> list[SearchResult]:
+    """Find a coin's id from its ticker or name. Ordered by market cap. Coins can share a ticker: check the name."""
+    async with tool_errors():
+        return [SearchResult(**coin) for coin in await search_coins(query, limit)]
+
+
+@mcp.tool(name="get_prices", annotations=READ_ONLY)
+async def get_prices_tool(
+    ids: Annotated[list[str], Field(min_length=1, max_length=100, description="CoinGecko ids, such as cosmos")],
+    currency: Currency = "usd",
+) -> dict[str, Any]:
+    """Get current prices, 24h change in percent, market cap and circulating supply.
+
+    Ids in unknown do not exist. Ids in unavailable have no price right now because the sources are down.
+    """
+    async with tool_errors():
+        prices, unavailable = await get_prices(ids, currency)
+    unknown = [i for i in ids if i.strip() not in prices and i.strip() not in unavailable]
+    return {"prices": prices, "unknown": unknown, "unavailable": unavailable}
+
+
+@mcp.tool(name="get_price_history", annotations=READ_ONLY)
+async def get_price_history_tool(
+    id: Annotated[str, Field(pattern=COIN_ID, max_length=128, description="One CoinGecko id, such as cosmos")],
+    currency: Currency = "usd",
+    days: Annotated[int, Field(ge=1, le=365)] = 7,
+) -> dict[str, Any]:
+    """Get how a coin's price moved over the last days: change in percent, low, high, and a sample of prices.
+
+    To compare coins, call this once for each with the same days.
+    """
+    async with tool_errors():
+        points = await get_price_history(id, currency, days)
+    if not points:
+        raise ToolError("No history for this coin")
+    first, last = points[0], points[-1]
+    step = max(1, -(-len(points) // (MAX_HISTORY_POINTS - 1)))
+    sample = points[::step]
+    if sample[-1] != last:
+        sample.append(last)
+    return {
+        "first": first,
+        "last": last,
+        "change_percent": round((last["price"] / first["price"] - 1) * 100, 2) if first["price"] else None,
+        # From every point, not only the sample
+        "low": min(points, key=lambda p: p["price"]),
+        "high": max(points, key=lambda p: p["price"]),
+        "sample": sample,
+    }
+
+
 LLMS_TXT = """# Crypto Prices API
 
 > Cached cryptocurrency prices from CoinGecko, with DeFiLlama as a fallback. Read-only, no authentication.
@@ -469,5 +582,6 @@ Coins are identified by CoinGecko id (`cosmos`), not by ticker (`ATOM`).
 
 ## Docs
 
+- MCP server: `/mcp` (streamable HTTP), with tools to search coins, and get prices and history
 - [OpenAPI schema](/openapi.json): every endpoint, parameter and response
 """

@@ -4,5 +4,5 @@ description: Cached cryptocurrency prices from CoinGecko
 type: application
 home: https://github.com/CharlesJUDITH/get-crypto-prices
 # Both are the version of the app. appVersion is the default image tag
-version: 0.0.14
-appVersion: 0.0.14
+version: 0.0.15
+appVersion: 0.0.15

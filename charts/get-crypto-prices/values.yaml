@@ -60,9 +60,10 @@ ingress:
 resources:
   requests:
     cpu: 100m
-    memory: 256Mi
+    # About 90 MB for each of the 4 workers
+    memory: 384Mi
   limits:
-    memory: 512Mi
+    memory: 768Mi
 
 autoscaling:
   enabled: false
