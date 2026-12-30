@@ -10,7 +10,17 @@ docker run -d --name redis --network prices redis:8 --requirepass yourpassword
 docker run --network prices -p 8000:8000 -e REDIS_HOST=redis -e REDIS_PASSWORD=yourpassword ghcr.io/charlesjudith/get-crypto-prices:0.0.12
 ```
 
-For Kubernetes, there's a Helm chart: https://github.com/StakeLab-Zone/StakeLab/tree/main/Charts/coingecko-api
+### On Kubernetes
+
+The Helm chart is in this repository, and includes Redis:
+
+```
+helm upgrade --install prices ./charts/get-crypto-prices --set redis.password=yourpassword
+```
+
+To keep the password out of the command, put it in a secret under the key `redis-password` and set `redis.existingSecret`. To use your own Redis, set `redis.enabled=false` and `redis.host`. The other settings are in [values.yaml](charts/get-crypto-prices/values.yaml).
+
+### Settings
 
 | Variable | Default | |
 | --- | --- | --- |

@@ -1,0 +1,8 @@
+apiVersion: v2
+name: get-crypto-prices
+description: Cached cryptocurrency prices from CoinGecko
+type: application
+home: https://github.com/CharlesJUDITH/get-crypto-prices
+version: 0.1.0
+# Also the default image tag
+appVersion: 0.0.12
