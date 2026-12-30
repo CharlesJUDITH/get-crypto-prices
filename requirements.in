@@ -1,6 +1,7 @@
 fastapi
 httpx
 jinja2
+mcp
 redis
 uvicorn
 uvloop

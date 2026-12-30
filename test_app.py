@@ -17,6 +17,7 @@ class CoinGecko:
     def __init__(self):
         self.status = 200
         self.headers = {}
+        self.history = [[1735689600000, 6.5], [1735693200000, None]]
         self.delay = 0.01
         self.llama_ids = set()
         self.llama_status = 200
@@ -44,7 +45,7 @@ class CoinGecko:
         if self.status != 200:
             return httpx.Response(self.status, json={"error": "nope"}, headers=self.headers)
         if request.url.path.endswith("/market_chart"):
-            return httpx.Response(200, json={"prices": [[1735689600000, 6.5], [1735693200000, None]]})
+            return httpx.Response(200, json={"prices": self.history})
         if request.url.path.endswith("/search"):
             return httpx.Response(200, json={"coins": [
                 {"id": "cosmos", "symbol": "ATOM", "name": "Cosmos Hub", "market_cap_rank": 94, "thumb": "x"},
@@ -261,3 +262,61 @@ def test_requests_do_not_hang_when_the_shared_call_fails(client, gecko):
     assert {r.status_code for r in get_all(client, ["/price?symbols=cosmos"] * 5)} == {503}
     assert len(gecko.calls) == 1
     assert client.portal.call(module.app.state.redis.keys, "v3:lock:*") == []
+
+
+def call_mcp(client, method, params=None, headers=None):
+    response = client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
+        headers={"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18", **(headers or {})},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["result"]
+
+
+def call_tool(client, name, **arguments):
+    result = call_mcp(client, "tools/call", {"name": name, "arguments": arguments})
+    return result.get("isError", False), result.get("structuredContent"), result["content"]
+
+
+def test_mcp_lists_read_only_tools(client):
+    tools = {tool["name"]: tool for tool in call_mcp(client, "tools/list")["tools"]}
+    assert set(tools) == {"search_coins", "get_prices", "get_price_history"}
+    assert all(tool["description"] and tool["annotations"]["readOnlyHint"] for tool in tools.values())
+
+
+def test_mcp_search_and_prices(client, gecko):
+    _, found, _ = call_tool(client, "search_coins", query="atom", limit=1)
+    assert found["result"][0]["id"] == "cosmos"
+    _, result, _ = call_tool(client, "get_prices", ids=["cosmos", "unknown"])
+    assert result["prices"]["cosmos"]["usd"] == 7
+    assert (result["unknown"], result["unavailable"]) == (["unknown"], [])
+    # The cache is shared with the HTTP API
+    client.get("/price?symbols=cosmos")
+    assert len(gecko.calls) == 2
+
+
+def test_mcp_history_is_summarized(client, gecko):
+    gecko.history = [[1735689600000 + n * 3600000, 100 + n] for n in range(2000)]
+    gecko.history[777][1] = 1
+    _, result, _ = call_tool(client, "get_price_history", id="cosmos", days=90)
+    assert (result["first"]["price"], result["last"]["price"], result["change_percent"]) == (100, 2099, 1999)
+    assert (result["low"]["price"], result["high"]["price"]) == (1, 2099)
+    assert len(result["sample"]) <= module.MAX_HISTORY_POINTS
+    assert (result["sample"][0], result["sample"][-1]) == (result["first"], result["last"])
+
+
+def test_mcp_errors_tell_the_agent_why(client, gecko):
+    failed, _, content = call_tool(client, "get_price_history", id="../ping")
+    assert failed
+    gecko.status = 404
+    failed, _, content = call_tool(client, "get_price_history", id="nope")
+    assert failed and "Unknown coin id" in content[0]["text"]
+    gecko.status = 500
+    failed, _, content = call_tool(client, "get_prices", ids=["cosmos"])
+    assert failed and "No price source is available" in content[0]["text"]
+
+
+def test_mcp_refuses_browsers(client):
+    response = client.post("/mcp", json={}, headers={"Origin": "https://evil.example"})
+    assert response.status_code == 403

@@ -7,7 +7,7 @@ A FastAPI application that serves crypto prices from a Redis cache, so that seve
 ```
 docker network create prices
 docker run -d --name redis --network prices redis:8 --requirepass yourpassword
-docker run --network prices -p 8000:8000 -e REDIS_HOST=redis -e REDIS_PASSWORD=yourpassword ghcr.io/charlesjudith/get-crypto-prices:0.0.14
+docker run --network prices -p 8000:8000 -e REDIS_HOST=redis -e REDIS_PASSWORD=yourpassword ghcr.io/charlesjudith/get-crypto-prices:0.0.15
 ```
 
 ### On Kubernetes
@@ -53,7 +53,15 @@ The full API documentation is at `/docs`.
 
 ## AI agents
 
-`/llms.txt` explains the API to an agent, and `/openapi.json` describes each endpoint so that it can be loaded as a tool. Agents that work on this repository should read `AGENTS.md`.
+There's an MCP server at `/mcp`, with tools to search coins, and get prices and history. To add it to Claude Code:
+
+```
+claude mcp add --transport http crypto-prices http://127.0.0.1:8000/mcp
+```
+
+It has no authentication, like the rest of the API.
+
+Without MCP, `/llms.txt` explains the API to an agent, and `/openapi.json` describes each endpoint so that it can be loaded as a tool. Agents that work on this repository should read `AGENTS.md`.
 
 ## Development
 

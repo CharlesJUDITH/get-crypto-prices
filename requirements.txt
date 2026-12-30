@@ -8,45 +8,100 @@ anyio==4.17.0
     # via
     #   fastapi
     #   httpx
+    #   httpx2
+    #   mcp
+    #   sse-starlette
     #   starlette
+attrs==26.1.0
+    # via
+    #   jsonschema
+    #   referencing
 certifi==2026.11.20
     # via
     #   httpcore
     #   httpx
+cffi==2.1.1
+    # via cryptography
 click==8.5.1
     # via uvicorn
+cryptography==51.0.1
+    # via pyjwt
 fastapi==0.170.4
     # via -r requirements.in
 h11==0.16.0
     # via
     #   httpcore
+    #   httpcore2
     #   uvicorn
 httpcore==1.0.9
     # via httpx
+httpcore2==2.18.4
+    # via httpx2
 httpx==0.29.0
     # via -r requirements.in
+httpx2==2.18.4
+    # via mcp
 idna==3.22
     # via
     #   anyio
     #   httpx
+    #   httpx2
 jinja2==3.1.6
     # via -r requirements.in
+jsonschema==4.26.0
+    # via mcp
+jsonschema-specifications==2025.9.1
+    # via jsonschema
 markupsafe==3.0.4
     # via jinja2
+mcp==2.4.1
+    # via -r requirements.in
+mcp-types==2.4.1
+    # via mcp
 opentelemetry-api==1.46.2
-    # via fastapi
+    # via
+    #   fastapi
+    #   mcp
+pycparser==3.12
+    # via cffi
 pydantic==2.14.4
-    # via fastapi
+    # via
+    #   fastapi
+    #   mcp
+    #   mcp-types
 pydantic-core==2.50.5
     # via pydantic
+pyjwt==2.15.1
+    # via mcp
+python-multipart==0.0.37
+    # via mcp
 redis==8.2.1
     # via -r requirements.in
+referencing==0.37.0
+    # via
+    #   jsonschema
+    #   jsonschema-specifications
+rpds-py==2026.12.2
+    # via
+    #   jsonschema
+    #   referencing
+sse-starlette==5.0.0
+    # via mcp
 starlette==1.11.2
-    # via fastapi
+    # via
+    #   fastapi
+    #   mcp
+    #   sse-starlette
+truststore==0.10.5
+    # via
+    #   httpcore2
+    #   httpx2
 typing-extensions==4.16.0
     # via
     #   anyio
     #   fastapi
+    #   mcp
+    #   mcp-types
     #   opentelemetry-api
     #   pydantic
     #   pydantic-core
@@ -54,8 +109,11 @@ typing-extensions==4.16.0
 typing-inspection==0.4.5
     # via
     #   fastapi
+    #   mcp
     #   pydantic
 uvicorn==0.58.0
-    # via -r requirements.in
+    # via
+    #   -r requirements.in
+    #   mcp
 uvloop==0.24.0
     # via -r requirements.in
