@@ -21,6 +21,7 @@ spec:
     metadata:
       annotations:
         {{- include "prices.podAnnotations" . | nindent 8 }}
+        checksum/coingecko-api-key: {{ .Values.coingecko.apiKey | toString | sha256sum }}
       labels:
         {{- include "prices.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: api
@@ -50,6 +51,15 @@ spec:
             - name: STALE_EXPIRATION_TIME
               value: {{ .Values.cache.staleExpirationTime | int | quote }}
             {{- include "prices.redisPasswordEnv" . | nindent 12 }}
+            {{- if or .Values.coingecko.apiKey .Values.coingecko.existingSecret }}
+            - name: COINGECKO_API_PLAN
+              value: {{ .Values.coingecko.plan | quote }}
+            - name: COINGECKO_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.coingecko.existingSecret | default (printf "%s-coingecko" (include "prices.fullname" .)) }}
+                  key: api-key
+            {{- end }}
           ports:
             - name: http
               containerPort: 8000

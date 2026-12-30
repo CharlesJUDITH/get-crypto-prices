@@ -5,6 +5,7 @@ import os
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Annotated, Any
 from urllib.parse import quote
 
@@ -16,7 +17,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 from redis.exceptions import RedisError
 
-VERSION = "0.0.12"
+VERSION = "0.0.13"
 
 REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
@@ -27,7 +28,20 @@ CACHE_EXPIRATION_TIME = int(os.getenv("CACHE_EXPIRATION_TIME", "300"))
 # How long a value is kept as a fallback for when CoinGecko is unavailable
 STALE_EXPIRATION_TIME = int(os.getenv("STALE_EXPIRATION_TIME", "86400"))
 
-COINGECKO_URL = "https://api.coingecko.com/api/v3"
+# Optional: without a key, CoinGecko's public rate limit applies
+COINGECKO_API_KEY = os.getenv("COINGECKO_API_KEY", "")
+# "demo" for a free key, "pro" for a paid one
+COINGECKO_API_PLAN = os.getenv("COINGECKO_API_PLAN", "demo")
+if COINGECKO_API_PLAN not in ("demo", "pro"):
+    raise ValueError("COINGECKO_API_PLAN must be demo or pro")
+
+COINGECKO_URL = f"https://{'pro-api' if COINGECKO_API_KEY and COINGECKO_API_PLAN == 'pro' else 'api'}.coingecko.com/api/v3"
+COINGECKO_HEADERS = {f"x-cg-{COINGECKO_API_PLAN}-api-key": COINGECKO_API_KEY} if COINGECKO_API_KEY else {}
+DEFILLAMA_URL = "https://coins.llama.fi"
+# How long CoinGecko is left alone after it fails, unless it asks for longer
+COOLDOWN = 30
+MAX_COOLDOWN = 300
+COOLDOWN_KEY = "v3:coingecko-cooldown"
 # CoinGecko allows up to 250 ids per request
 BATCH_SIZE = 100
 MAX_SYMBOLS = 1000
@@ -39,7 +53,7 @@ logger = logging.getLogger("get-crypto-prices")
 
 
 class UpstreamError(Exception):
-    """CoinGecko could not be reached, or did not return usable data."""
+    """A price source could not be reached, or did not return usable data."""
 
 
 class SearchResult(BaseModel):
@@ -47,6 +61,11 @@ class SearchResult(BaseModel):
     symbol: str
     name: str
     market_cap_rank: int | None = None
+
+
+class PricePoint(BaseModel):
+    time: datetime
+    price: float
 
 
 @asynccontextmanager
@@ -60,7 +79,7 @@ async def lifespan(app: FastAPI):
         socket_connect_timeout=2,
         socket_timeout=2,
     )
-    app.state.http = httpx.AsyncClient(base_url=COINGECKO_URL, timeout=10)
+    app.state.http = httpx.AsyncClient(timeout=10)
     yield
     await app.state.http.aclose()
     await app.state.redis.aclose()
@@ -69,7 +88,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Crypto Prices API",
     description=(
-        "Cached cryptocurrency prices from CoinGecko. Coins are identified by CoinGecko id "
+        "Cached cryptocurrency prices from CoinGecko, with DeFiLlama as a fallback. Coins are identified by CoinGecko id "
         "(`cosmos`), not by ticker (`ATOM`): use `/search` to find the id, then `/price`."
     ),
     version=VERSION,
@@ -85,20 +104,40 @@ async def redis_unavailable(request: Request, exc: RedisError):
 
 
 async def coingecko_get(path: str, params: dict | None = None) -> Any:
+    # Shared by every worker, so that a rate limit is not made worse by more requests
+    if await app.state.redis.exists(COOLDOWN_KEY):
+        raise UpstreamError
+    cooldown = COOLDOWN
     try:
-        response = await app.state.http.get(path, params=params)
+        response = await app.state.http.get(COINGECKO_URL + path, params=params, headers=COINGECKO_HEADERS)
         if response.status_code == 400:
             raise HTTPException(status_code=400, detail="CoinGecko rejected the request: check the currency")
+        if response.status_code == 404:
+            raise HTTPException(status_code=404, detail="Unknown coin id: find it with /search")
+        retry_after = response.headers.get("retry-after", "")
+        if retry_after.isdecimal():
+            cooldown = min(max(int(retry_after), COOLDOWN), MAX_COOLDOWN)
         response.raise_for_status()
         return response.json()
     except (httpx.HTTPError, ValueError) as e:
-        logger.error("CoinGecko request to %s failed: %r", path, e)
+        logger.error("CoinGecko request to %s failed, pausing for %ss: %r", path, cooldown, e)
+        await app.state.redis.setex(COOLDOWN_KEY, cooldown, 1)
+        raise UpstreamError from e
+
+
+async def defillama_get(path: str, params: dict) -> dict:
+    try:
+        response = await app.state.http.get(DEFILLAMA_URL + path, params=params)
+        response.raise_for_status()
+        return response.json()["coins"]
+    except (httpx.HTTPError, ValueError, KeyError) as e:
+        logger.error("DeFiLlama request failed: %r", e)
         raise UpstreamError from e
 
 
 # Cached values are stored as {"fetched_at": ..., "data": ...} and outlive their
 # freshness, so that the last known value can be served during an outage.
-# The "v2:" prefix keeps them apart from the entries written by older versions.
+# The "v3:" prefix keeps them apart from the entries written by older versions.
 
 
 def is_fresh(entry: dict | None) -> bool:
@@ -134,29 +173,67 @@ async def cached(key: str, fetch: Callable[[], Awaitable[Any]]) -> Any:
 
 
 def price_key(coin_id: str, currency: str) -> str:
-    return f"v2:price:{coin_id}:{currency}"
+    return f"v3:price:{coin_id}:{currency}"
 
 
-async def fetch_prices(ids: list[str], currency: str) -> dict[str, dict]:
-    """Fetch one batch of prices, and cache them."""
+async def coingecko_prices(ids: list[str], currency: str) -> dict[str, dict]:
     markets = await coingecko_get(
         "/coins/markets",
         {"vs_currency": currency, "ids": ",".join(ids), "per_page": len(ids), "page": 1},
     )
-    prices = {
+    return {
         coin["id"]: {
             currency: coin["current_price"],
             f"{currency}_24h_change": coin["price_change_percentage_24h"],
             f"{currency}_market_cap": coin["market_cap"],
             "circulating_supply": coin["circulating_supply"],
             "last_updated": coin["last_updated"],
+            "source": "coingecko",
         }
         for coin in markets
         if coin["current_price"] is not None
     }
+
+
+async def defillama_prices(ids: list[str]) -> dict[str, dict]:
+    """DeFiLlama knows coins by their CoinGecko id, but only has prices in USD."""
+    coins = quote(",".join(f"coingecko:{i}" for i in ids), safe=":,")
+    prices, changes = await asyncio.gather(
+        defillama_get(f"/prices/current/{coins}", {"searchWidth": "1h"}),
+        defillama_get(f"/percentage/{coins}", {"period": "24h"}),
+        return_exceptions=True,
+    )
+    if isinstance(prices, BaseException):
+        raise prices
+    if isinstance(changes, BaseException):
+        changes = {}
+    return {
+        key.removeprefix("coingecko:"): {
+            "usd": coin["price"],
+            "usd_24h_change": changes.get(key),
+            "usd_market_cap": None,
+            "circulating_supply": None,
+            "last_updated": datetime.fromtimestamp(coin["timestamp"], UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+            "source": "defillama",
+        }
+        for key, coin in prices.items()
+    }
+
+
+async def fetch_prices(ids: list[str], currency: str) -> tuple[dict[str, dict], bool]:
+    """Fetch one batch of prices and cache them. Also tells whether CoinGecko answered."""
+    try:
+        prices, complete = await coingecko_prices(ids, currency), True
+    except UpstreamError:
+        prices, complete = {}, False
+        if currency == "usd":
+            try:
+                prices = await defillama_prices(ids)
+            except UpstreamError:
+                pass
     if prices:
         await cache_set({price_key(coin_id, currency): price for coin_id, price in prices.items()})
-    return prices
+    return prices, complete
 
 
 @app.get("/", include_in_schema=False)
@@ -177,8 +254,9 @@ async def llms_txt():
     responses={
         200: {
             "description": (
-                "Prices keyed by CoinGecko id. Unknown ids are left out. `stale` is true when CoinGecko "
-                "is unavailable and the last known price is returned: check `last_updated`. Ids with no "
+                "Prices keyed by CoinGecko id. Unknown ids are left out. `source` is `defillama` when CoinGecko "
+                "is unavailable: market cap and supply are then null. `stale` is true when no source has a "
+                "current price and the last known one is returned: check `last_updated`. Ids with no "
                 "known price during an outage are listed in the `X-Unavailable-Symbols` header."
             ),
             "content": {
@@ -190,6 +268,7 @@ async def llms_txt():
                             "usd_market_cap": 2787000000,
                             "circulating_supply": 390934204.0,
                             "last_updated": "2025-07-29T15:20:00.000Z",
+                            "source": "coingecko",
                             "stale": False,
                         }
                     }
@@ -197,7 +276,7 @@ async def llms_txt():
             },
         },
         400: {"description": "No symbols, too many symbols, or an unsupported currency"},
-        503: {"description": "CoinGecko is unavailable and no last known price exists, or the cache is down"},
+        503: {"description": "No source is available and no last known price exists, or the cache is down"},
     },
 )
 async def get_crypto_prices(
@@ -220,24 +299,24 @@ async def get_crypto_prices(
 
     missing = [i for i in ids if i not in prices]
     batches = [missing[n : n + BATCH_SIZE] for n in range(0, len(missing), BATCH_SIZE)]
-    results = await asyncio.gather(*(fetch_prices(b, currency) for b in batches), return_exceptions=True)
+    results = await asyncio.gather(*(fetch_prices(b, currency) for b in batches))
 
     unavailable = []
-    for batch, result in zip(batches, results):
-        if isinstance(result, UpstreamError):
-            for i in batch:
-                if entries[i]:
-                    prices[i] = {**entries[i]["data"], "stale": True}
-                else:
-                    unavailable.append(i)
-        elif isinstance(result, BaseException):
-            raise result
-        else:
-            prices.update({i: {**price, "stale": False} for i, price in result.items()})
+    for batch, (found, complete) in zip(batches, results):
+        prices.update({i: {**price, "stale": False} for i, price in found.items()})
+        if complete:
+            continue
+        for i in batch:
+            if i in found:
+                continue
+            if entries[i]:
+                prices[i] = {**entries[i]["data"], "stale": True}
+            else:
+                unavailable.append(i)
 
     if unavailable:
         if not prices:
-            raise HTTPException(status_code=503, detail="CoinGecko is unavailable")
+            raise HTTPException(status_code=503, detail="No price source is available")
         # Ids come from the query string, so percent-encode anything unsafe in a header
         response.headers["X-Unavailable-Symbols"] = quote(",".join(unavailable), safe=",")
     return {i: prices[i] for i in ids if i in prices}
@@ -260,7 +339,7 @@ async def search_coins(
         coins = (await coingecko_get("/search", {"query": query}))["coins"]
         return [{k: coin.get(k) for k in SearchResult.model_fields} for coin in coins[:25]]
 
-    return (await cached(f"v2:search:{query}", fetch))[:limit]
+    return (await cached(f"v3:search:{query}", fetch))[:limit]
 
 
 @app.get(
@@ -274,7 +353,39 @@ async def get_crypto_symbols():
     async def fetch():
         return [coin["id"] for coin in await coingecko_get("/coins/list")]
 
-    return await cached("v2:symbols", fetch)
+    return await cached("v3:symbols", fetch)
+
+
+@app.get(
+    "/history",
+    operation_id="get_price_history",
+    summary="Get past prices of one coin",
+    description="Oldest first. Points are about 5 minutes apart for 1 day, hourly up to 90 days, then daily.",
+    response_model=list[PricePoint],
+    responses={
+        400: {"description": "Unsupported currency"},
+        404: {"description": "Unknown coin id"},
+        503: {"description": "CoinGecko is unavailable and this history is not cached, or the cache is down"},
+    },
+)
+async def get_price_history(
+    symbol: Annotated[
+        str, Query(pattern=r"^[\w.-]*\w[\w.-]*$", max_length=128, description="One CoinGecko id", examples=["cosmos"])
+    ],
+    currency: Annotated[str, Query(max_length=16, description="Currency of the prices, such as usd, eur or btc")] = "usd",
+    days: Annotated[int, Query(ge=1, le=365)] = 7,
+):
+    currency = currency.strip().lower()
+
+    async def fetch():
+        chart = await coingecko_get(f"/coins/{quote(symbol)}/market_chart", {"vs_currency": currency, "days": days})
+        return [
+            {"time": datetime.fromtimestamp(ms / 1000, UTC).isoformat(), "price": price}
+            for ms, price in chart["prices"]
+            if price is not None
+        ]
+
+    return await cached(f"v3:history:{symbol}:{currency}:{days}", fetch)
 
 
 @app.get("/health", operation_id="health", summary="Check that the cache is reachable")
@@ -289,15 +400,17 @@ async def health_check():
 
 LLMS_TXT = """# Crypto Prices API
 
-> Cached cryptocurrency prices from CoinGecko. Read-only, no authentication.
+> Cached cryptocurrency prices from CoinGecko, with DeFiLlama as a fallback. Read-only, no authentication.
 
 Coins are identified by CoinGecko id (`cosmos`), not by ticker (`ATOM`).
 
 1. Find the id: `GET /search?q=atom`. Several coins can share a ticker, so check `name`.
 2. Get prices: `GET /price?symbols=cosmos,bitcoin&currency=usd`.
+3. Get past prices of one coin: `GET /history?symbol=cosmos&currency=usd&days=7` (up to 365 days).
 
 - Prices can be a few minutes old. `last_updated` is the time of the price.
-- `stale: true` means CoinGecko is unavailable and this is the last known price. Say so when you report it.
+- `source: defillama` means CoinGecko is unavailable. Market cap and supply are then null, not zero.
+- `stale: true` means no source has a current price and this is the last known price. Say so when you report it.
 - An id missing from the `/price` response is unknown, or listed in the `X-Unavailable-Symbols` header.
 - Avoid `GET /symbols`: it returns many thousands of ids.
 

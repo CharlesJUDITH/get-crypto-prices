@@ -14,8 +14,16 @@ replicaCount: 1
 cache:
   # Seconds before a price is refreshed
   expirationTime: 300
-  # Seconds a price is kept to be served while CoinGecko is unavailable
+  # Seconds a price is kept to be served while no source is available
   staleExpirationTime: 86400
+
+# Optional CoinGecko API key, for a higher rate limit
+coingecko:
+  apiKey: ""
+  # Name of an existing secret that has an "api-key" key
+  existingSecret: ""
+  # demo for a free key, pro for a paid one
+  plan: demo
 
 redis:
   # Set to false to use your own Redis, at redis.host
