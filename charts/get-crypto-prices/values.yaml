@@ -1,0 +1,68 @@
+image:
+  repository: ghcr.io/charlesjudith/get-crypto-prices
+  # Defaults to the chart's appVersion
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# Ignored when autoscaling is enabled
+replicaCount: 1
+
+cache:
+  # Seconds before a price is refreshed
+  expirationTime: 300
+  # Seconds a price is kept to be served while CoinGecko is unavailable
+  staleExpirationTime: 86400
+
+redis:
+  # Set to false to use your own Redis, at redis.host
+  enabled: true
+  image: redis:8
+  # Only used when redis.enabled is false
+  host: ""
+  port: 6379
+  db: 0
+  # Set one of: password, existingSecret, or allowEmptyPassword: true
+  password: ""
+  # Name of an existing secret that has a "redis-password" key
+  existingSecret: ""
+  allowEmptyPassword: false
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+
+service:
+  type: ClusterIP
+  port: 80
+
+ingress:
+  enabled: false
+  className: nginx
+  annotations: {}
+  host: prices.example.com
+  # Name of the TLS secret. Leave empty to serve plain HTTP
+  tlsSecretName: ""
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    memory: 512Mi
+
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 4
+  targetCPUUtilizationPercentage: 80
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

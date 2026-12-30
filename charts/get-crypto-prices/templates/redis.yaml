@@ -1,0 +1,71 @@
+{{- if .Values.redis.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "prices.fullname" . }}-redis
+  labels:
+    {{- include "prices.labels" . | nindent 4 }}
+    app.kubernetes.io/component: redis
+spec:
+  # Each Redis pod would have its own cache
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "prices.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: redis
+  template:
+    metadata:
+      annotations:
+        {{- include "prices.podAnnotations" . | nindent 8 }}
+      labels:
+        {{- include "prices.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: redis
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- include "prices.scheduling" . | nindent 6 }}
+      containers:
+        - name: redis
+          image: {{ .Values.redis.image | quote }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          args:
+            - --port
+            - {{ .Values.redis.port | quote }}
+            # The cache is not worth persisting
+            - --save
+            - ""
+            {{- if include "prices.redisSecretName" . }}
+            - --requirepass
+            - $(REDIS_PASSWORD)
+            {{- end }}
+          env:
+            {{- include "prices.redisPasswordEnv" . | nindent 12 }}
+          ports:
+            - name: redis
+              containerPort: {{ .Values.redis.port }}
+          readinessProbe:
+            tcpSocket:
+              port: redis
+          resources:
+            {{- toYaml .Values.redis.resources | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "prices.fullname" . }}-redis
+  labels:
+    {{- include "prices.labels" . | nindent 4 }}
+spec:
+  ports:
+    - name: redis
+      port: {{ .Values.redis.port }}
+      targetPort: redis
+  selector:
+    {{- include "prices.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: redis
+{{- end }}
