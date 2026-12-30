@@ -1,49 +1,50 @@
-# CoinGeckgo prices
+# Crypto prices
 
-A basic FastAPI application with Redis to cache the query results.
+A FastAPI application that serves CoinGecko prices from a Redis cache, so that several apps can share CoinGecko's rate limit. When CoinGecko is unavailable, it serves the last known prices.
 
-## Requirements
-
-- Docker
-
-## Local run
-
-Export some environment variables:
-
-`export REDIS_PORT=6379`
-`export REDIS_HOST=localhost`
-`export REDIS_DB=0`
-`CACHE_EXPIRATION_TIME=500` default value: 300
-
-For "production usage", use a password:
-`export REDIS_PASSEWORD=youpasswordhere`
-
-### Run the redis container
-
-`docker run -d --name redis --env REDIS_PASSWORD -p 6379:6379 redis`
-
-If you want to have an "advanced interface" to watch the cache, use redis-stack:
-
-`docker run -d --name redis -p 6379:6379 -p 8001:8001 --env redis/redis-stack:latest`
-
-### Run the python app
-
-`docker pull ghcr.io/charlesjudith/get-crypto-prices:0.0.7`
-
-`docker run --env REDIS_HOST --env REDIS_PORT --env REDIS_DB --env REDIS_PASSWORD --env CACHE_EXPIRATION_TIME -p 8000:8000 ghcr.io/charlesjudith/get-crypto-prices:0.0.11`
-
-Check the API doc: `http://127.0.0.1:8000/docs`
-
-Use the API: `http://127.0.0.1:8000/price?symbols=cosmos&currency=usd`
-
-Price on the last 24 hours is sent by default:
+## Run it
 
 ```
-{"cosmos":{"usd":7.13,"usd_24h_change":3.6971000822019406}}
+docker network create prices
+docker run -d --name redis --network prices redis:8 --requirepass yourpassword
+docker run --network prices -p 8000:8000 -e REDIS_HOST=redis -e REDIS_PASSWORD=yourpassword ghcr.io/charlesjudith/get-crypto-prices:0.0.12
 ```
 
-For Kubernetes deployment, there's an Helm chart: https://github.com/StakeLab-Zone/StakeLab/tree/main/Charts/coingecko-api
+For Kubernetes, there's a Helm chart: https://github.com/StakeLab-Zone/StakeLab/tree/main/Charts/coingecko-api
 
-## Demo
+| Variable | Default | |
+| --- | --- | --- |
+| `REDIS_HOST` | `localhost` | |
+| `REDIS_PORT` | `6379` | |
+| `REDIS_DB` | `0` | |
+| `REDIS_PASSWORD` | none | |
+| `CACHE_EXPIRATION_TIME` | `300` | Seconds before a price is refreshed |
+| `STALE_EXPIRATION_TIME` | `86400` | Seconds a price is kept to be served while CoinGecko is unavailable |
 
-The demo deployed on Akash cloud is not up.
+## Use it
+
+Coins are identified by CoinGecko id, not by ticker. Find the id with `/search?q=atom`, then get the price with `/price?symbols=cosmos&currency=usd`:
+
+```
+{"cosmos":{"usd":7.13,"usd_24h_change":3.697,"usd_market_cap":2787000000,"circulating_supply":390934204.0,"last_updated":"2025-07-29T15:20:00.000Z","stale":false}}
+```
+
+- `stale` is `true` when CoinGecko is unavailable and this is the last known price.
+- Unknown ids are left out of the response.
+- During an outage, ids with no known price are listed in the `X-Unavailable-Symbols` header. If there is no price at all to return, the status is 503.
+- `/health` returns 503 when Redis is unavailable.
+
+The full API documentation is at `/docs`.
+
+## AI agents
+
+`/llms.txt` explains the API to an agent, and `/openapi.json` describes each endpoint so that it can be loaded as a tool. Agents that work on this repository should read `AGENTS.md`.
+
+## Development
+
+```
+uv venv && uv pip install -r requirements-dev.txt
+.venv/bin/python -m pytest
+```
+
+To update the dependencies: `uv pip compile --upgrade requirements.in --python-version 3.13 --python-platform linux -o requirements.txt`
