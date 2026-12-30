@@ -15,18 +15,34 @@ class CoinGecko:
 
     def __init__(self):
         self.status = 200
+        self.headers = {}
+        self.llama_ids = set()
+        self.llama_status = 200
         self.fail_ids = set()
         self.calls = []
         self.in_flight = self.max_in_flight = 0
 
+    def llama(self, request):
+        if self.llama_status != 200:
+            return httpx.Response(self.llama_status)
+        asked = request.url.path.rsplit("/", 1)[1].split(",")
+        found = [key for key in asked if key.removeprefix("coingecko:") in self.llama_ids]
+        if "/percentage/" in request.url.path:
+            return httpx.Response(200, json={"coins": {key: 2.5 for key in found}})
+        return httpx.Response(200, json={"coins": {key: {"price": 8.0, "timestamp": 1735689600} for key in found}})
+
     async def __call__(self, request):
-        self.calls.append(request.url)
+        if request.url.host == "coins.llama.fi":
+            return self.llama(request)
+        self.calls.append(request)
         self.in_flight += 1
         self.max_in_flight = max(self.max_in_flight, self.in_flight)
         await asyncio.sleep(0.01)
         self.in_flight -= 1
         if self.status != 200:
-            return httpx.Response(self.status, json={"error": "nope"})
+            return httpx.Response(self.status, json={"error": "nope"}, headers=self.headers)
+        if request.url.path.endswith("/market_chart"):
+            return httpx.Response(200, json={"prices": [[1735689600000, 6.5], [1735693200000, None]]})
         if request.url.path.endswith("/search"):
             return httpx.Response(200, json={"coins": [
                 {"id": "cosmos", "symbol": "ATOM", "name": "Cosmos Hub", "market_cap_rank": 94, "thumb": "x"},
@@ -54,7 +70,7 @@ def client(gecko):
     with TestClient(module.app) as client:
         module.app.state.redis = fakeredis.FakeAsyncRedis(decode_responses=True)
         module.app.state.http = httpx.AsyncClient(
-            base_url=module.COINGECKO_URL, transport=httpx.MockTransport(gecko)
+            transport=httpx.MockTransport(gecko)
         )
         yield client
 
@@ -70,7 +86,8 @@ def expire(monkeypatch):
 def test_price_uses_one_call_then_the_cache(client, gecko):
     expected = {"cosmos": {
         "usd": 7, "usd_24h_change": 1.5, "usd_market_cap": 100, "circulating_supply": 10.0,
-        "last_updated": "2025-01-01T00:00:00.000Z", "stale": False,
+        "last_updated": "2025-01-01T00:00:00.000Z",
+        "source": "coingecko", "stale": False,
     }}
     assert client.get("/price?symbols=cosmos").json() == expected
     assert client.get("/price?symbols=cosmos&currency=USD").json() == expected
@@ -99,6 +116,67 @@ def test_outage_without_a_known_price_is_503(client, gecko):
     gecko.status = 500
     assert client.get("/price?symbols=cosmos").status_code == 503
     assert client.get("/symbols").status_code == 503
+
+
+def test_defillama_is_used_before_the_last_known_price(client, gecko, expire):
+    client.get("/price?symbols=cosmos,bitcoin")
+    expire()
+    gecko.status = 429
+    gecko.llama_ids = {"cosmos"}
+    prices = client.get("/price?symbols=cosmos,bitcoin").json()
+    assert prices["cosmos"] == {
+        "usd": 8.0, "usd_24h_change": 2.5, "usd_market_cap": None, "circulating_supply": None,
+        "last_updated": "2025-01-01T00:00:00.000Z", "source": "defillama", "stale": False,
+    }
+    assert (prices["bitcoin"]["source"], prices["bitcoin"]["stale"]) == ("coingecko", True)
+
+
+def test_defillama_is_only_used_for_usd(client, gecko):
+    gecko.status = 429
+    gecko.llama_ids = {"cosmos"}
+    assert client.get("/price?symbols=cosmos&currency=eur").status_code == 503
+
+
+def test_coingecko_is_left_alone_after_a_failure(client, gecko):
+    gecko.status = 429
+    gecko.headers = {"Retry-After": "120"}
+    client.get("/price?symbols=cosmos")
+    ttl = client.portal.call(module.app.state.redis.ttl, module.COOLDOWN_KEY)
+    assert 110 < ttl <= 120
+    gecko.status = 200
+    assert client.get("/price?symbols=cosmos").status_code == 503
+    assert len(gecko.calls) == 1
+    client.portal.call(module.app.state.redis.delete, module.COOLDOWN_KEY)
+    assert client.get("/price?symbols=cosmos").status_code == 200
+
+
+def test_bad_request_does_not_pause_coingecko(client, gecko):
+    gecko.status = 400
+    client.get("/price?symbols=cosmos&currency=nope")
+    gecko.status = 200
+    assert client.get("/price?symbols=cosmos").json()["cosmos"]["source"] == "coingecko"
+
+
+def test_api_key_goes_to_coingecko_only(client, gecko, monkeypatch):
+    monkeypatch.setattr(module, "COINGECKO_HEADERS", {"x-cg-demo-api-key": "k"})
+    seen = []
+    llama = gecko.llama
+    gecko.llama = lambda request: seen.append(request) or llama(request)
+    gecko.status = 500
+    client.get("/price?symbols=cosmos")
+    assert gecko.calls[0].headers["x-cg-demo-api-key"] == "k"
+    assert len(seen) == 2 and all("x-cg-demo-api-key" not in r.headers for r in seen)
+
+
+def test_history(client, gecko):
+    url = "/history?symbol=cosmos&days=30"
+    assert client.get(url).json() == [{"time": "2025-01-01T00:00:00Z", "price": 6.5}]
+    client.get(url)
+    assert len(gecko.calls) == 1
+    for bad in ("symbol=cosmos&days=366", "symbol=..", "symbol=a/b", "symbol="):
+        assert client.get("/history?" + bad).status_code == 422
+    gecko.status = 404
+    assert client.get("/history?symbol=nope").status_code == 404
 
 
 def test_unknown_id_is_left_out(client):
