@@ -6,5 +6,4 @@
 - Change `v3:` in the cache keys when the format of cached values changes, because Redis outlives a deployment.
 - When an endpoint changes, update `LLMS_TXT` in `app.py` and the README.
 - Edit `requirements.in`, not `requirements.txt`. The README has the command to regenerate it.
-- Pushing a git tag publishes the Docker image. Set `VERSION` in `app.py` and `appVersion` in `charts/get-crypto-prices/Chart.yaml` to match.
-- Increase `version` in `Chart.yaml` when the chart changes.
+- Pushing a git tag publishes the Docker image and the Helm chart. `VERSION` in `app.py`, and `version` and `appVersion` in `charts/get-crypto-prices/Chart.yaml`, must all match the tag.

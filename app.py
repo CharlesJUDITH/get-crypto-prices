@@ -17,7 +17,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 from redis.exceptions import RedisError
 
-VERSION = "0.0.13"
+VERSION = "0.0.14"
 
 REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
@@ -42,6 +42,8 @@ DEFILLAMA_URL = "https://coins.llama.fi"
 COOLDOWN = 30
 MAX_COOLDOWN = 300
 COOLDOWN_KEY = "v3:coingecko-cooldown"
+# Longer than the slowest fetch: a 10s timeout for each source
+LOCK_EXPIRATION_TIME = 25
 # CoinGecko allows up to 250 ids per request
 BATCH_SIZE = 100
 MAX_SYMBOLS = 1000
@@ -157,19 +159,52 @@ async def cache_set(items: dict[str, Any]) -> None:
         await pipe.execute()
 
 
+# When a value expires, the first request to claim it fetches it, and the others wait
+# for the result. Locks are in Redis because the requests can be in different workers.
+
+
+async def claim(keys: list[str]) -> set[str]:
+    """Return the keys that this request has to fetch, and then release."""
+    async with app.state.redis.pipeline(transaction=False) as pipe:
+        for key in keys:
+            pipe.set(f"v3:lock:{key}", 1, nx=True, ex=LOCK_EXPIRATION_TIME)
+        return {key for key, claimed in zip(keys, await pipe.execute()) if claimed}
+
+
+async def release(keys: set[str]) -> None:
+    if keys:
+        await app.state.redis.delete(*(f"v3:lock:{key}" for key in keys))
+
+
+async def wait_for(keys: list[str]) -> dict[str, Any]:
+    """Wait for other requests to fetch these keys. Those that they could not fetch are left out."""
+    while True:
+        # Read before the entries: once a lock is gone, its entry is already there
+        locks = await app.state.redis.mget([f"v3:lock:{key}" for key in keys])
+        entries = await cache_get(keys)
+        if all(is_fresh(entry) or not lock for entry, lock in zip(entries, locks)):
+            return {key: entry["data"] for key, entry in zip(keys, entries) if is_fresh(entry)}
+        await asyncio.sleep(0.05)
+
+
 async def cached(key: str, fetch: Callable[[], Awaitable[Any]]) -> Any:
     [entry] = await cache_get([key])
     if is_fresh(entry):
         return entry["data"]
+    claimed = await claim([key])
     try:
+        if not claimed and (found := await wait_for([key])):
+            return found[key]
         data = await fetch()
+        await cache_set({key: data})
+        return data
     except UpstreamError:
         if entry:
             logger.warning("Serving the last known value of %s", key)
             return entry["data"]
         raise HTTPException(status_code=503, detail="CoinGecko is unavailable")
-    await cache_set({key: data})
-    return data
+    finally:
+        await release(claimed)
 
 
 def price_key(coin_id: str, currency: str) -> str:
@@ -236,6 +271,18 @@ async def fetch_prices(ids: list[str], currency: str) -> tuple[dict[str, dict], 
     return prices, complete
 
 
+async def refresh_prices(ids: list[str], currency: str) -> tuple[dict[str, dict], list[str]]:
+    """Fetch prices in batches. Also returns the ids that no source could answer for."""
+    batches = [ids[n : n + BATCH_SIZE] for n in range(0, len(ids), BATCH_SIZE)]
+    prices, failed = {}, []
+    results = await asyncio.gather(*(fetch_prices(batch, currency) for batch in batches))
+    for batch, (found, complete) in zip(batches, results):
+        prices.update(found)
+        if not complete:
+            failed += [i for i in batch if i not in found]
+    return prices, failed
+
+
 @app.get("/", include_in_schema=False)
 async def home(request: Request):
     return templates.TemplateResponse(request, "index.html", {"app_name": app.title})
@@ -297,18 +344,24 @@ async def get_crypto_prices(
     entries = dict(zip(ids, await cache_get([price_key(i, currency) for i in ids])))
     prices = {i: {**e["data"], "stale": False} for i, e in entries.items() if is_fresh(e)}
 
-    missing = [i for i in ids if i not in prices]
-    batches = [missing[n : n + BATCH_SIZE] for n in range(0, len(missing), BATCH_SIZE)]
-    results = await asyncio.gather(*(fetch_prices(b, currency) for b in batches))
-
     unavailable = []
-    for batch, (found, complete) in zip(batches, results):
+    if missing := [i for i in ids if i not in prices]:
+        claimed = await claim([price_key(i, currency) for i in missing])
+        try:
+            found, failed = await refresh_prices([i for i in missing if price_key(i, currency) in claimed], currency)
+        finally:
+            await release(claimed)
+
+        # Only wait once our own keys are released, so that two requests can't wait for each other
+        if others := [i for i in missing if price_key(i, currency) not in claimed]:
+            waited = await wait_for([price_key(i, currency) for i in others])
+            found.update({i: waited[price_key(i, currency)] for i in others if price_key(i, currency) in waited})
+            retried, still_failed = await refresh_prices([i for i in others if i not in found], currency)
+            found.update(retried)
+            failed += still_failed
+
         prices.update({i: {**price, "stale": False} for i, price in found.items()})
-        if complete:
-            continue
-        for i in batch:
-            if i in found:
-                continue
+        for i in failed:
             if entries[i]:
                 prices[i] = {**entries[i]["data"], "stale": True}
             else:

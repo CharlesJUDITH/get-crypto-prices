@@ -1,5 +1,6 @@
 import asyncio
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import fakeredis
 import httpx
@@ -16,6 +17,7 @@ class CoinGecko:
     def __init__(self):
         self.status = 200
         self.headers = {}
+        self.delay = 0.01
         self.llama_ids = set()
         self.llama_status = 200
         self.fail_ids = set()
@@ -37,7 +39,7 @@ class CoinGecko:
         self.calls.append(request)
         self.in_flight += 1
         self.max_in_flight = max(self.max_in_flight, self.in_flight)
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(self.delay)
         self.in_flight -= 1
         if self.status != 200:
             return httpx.Response(self.status, json={"error": "nope"}, headers=self.headers)
@@ -229,3 +231,33 @@ def test_pages(client):
     assert "/search?q=atom" in client.get("/llms.txt").text
     paths = client.get("/openapi.json").json()["paths"]
     assert paths["/price"]["get"]["operationId"] == "get_prices"
+
+
+def get_all(client, urls):
+    with ThreadPoolExecutor(len(urls)) as pool:
+        return list(pool.map(client.get, urls))
+
+
+def test_simultaneous_requests_share_one_call(client, gecko):
+    gecko.delay = 0.3
+    responses = get_all(client, ["/price?symbols=cosmos"] * 10)
+    assert {r.json()["cosmos"]["usd"] for r in responses} == {7}
+    assert len(gecko.calls) == 1
+    get_all(client, ["/history?symbol=cosmos"] * 10)
+    assert len(gecko.calls) == 2
+
+
+def test_overlapping_requests_only_fetch_what_they_claimed(client, gecko):
+    gecko.delay = 0.3
+    urls = ["/price?symbols=a,b", "/price?symbols=b,c", "/price?symbols=c,a"]
+    assert [list(r.json()) for r in get_all(client, urls)] == [["a", "b"], ["b", "c"], ["c", "a"]]
+    fetched = [i for call in gecko.calls for i in call.url.params["ids"].split(",")]
+    assert sorted(fetched) == ["a", "b", "c"]
+
+
+def test_requests_do_not_hang_when_the_shared_call_fails(client, gecko):
+    gecko.delay = 0.3
+    gecko.status = 500
+    assert {r.status_code for r in get_all(client, ["/price?symbols=cosmos"] * 5)} == {503}
+    assert len(gecko.calls) == 1
+    assert client.portal.call(module.app.state.redis.keys, "v3:lock:*") == []

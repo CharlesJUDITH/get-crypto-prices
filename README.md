@@ -7,15 +7,15 @@ A FastAPI application that serves crypto prices from a Redis cache, so that seve
 ```
 docker network create prices
 docker run -d --name redis --network prices redis:8 --requirepass yourpassword
-docker run --network prices -p 8000:8000 -e REDIS_HOST=redis -e REDIS_PASSWORD=yourpassword ghcr.io/charlesjudith/get-crypto-prices:0.0.13
+docker run --network prices -p 8000:8000 -e REDIS_HOST=redis -e REDIS_PASSWORD=yourpassword ghcr.io/charlesjudith/get-crypto-prices:0.0.14
 ```
 
 ### On Kubernetes
 
-The Helm chart is in this repository, and includes Redis:
+The Helm chart includes Redis:
 
 ```
-helm upgrade --install prices ./charts/get-crypto-prices --set redis.password=yourpassword
+helm upgrade --install prices oci://ghcr.io/charlesjudith/charts/get-crypto-prices --set redis.password=yourpassword
 ```
 
 To keep the password out of the command, put it in a secret under the key `redis-password` and set `redis.existingSecret`. A CoinGecko API key works the same way, with `coingecko.apiKey`, or `coingecko.existingSecret` and the key `api-key`. To use your own Redis, set `redis.enabled=false` and `redis.host`. The other settings are in [values.yaml](charts/get-crypto-prices/values.yaml).
@@ -60,6 +60,7 @@ The full API documentation is at `/docs`.
 ```
 uv venv && uv pip install -r requirements-dev.txt
 .venv/bin/python -m pytest
+.venv/bin/ruff check
 ```
 
 To update the dependencies: `uv pip compile --upgrade requirements.in --python-version 3.13 --python-platform linux -o requirements.txt`

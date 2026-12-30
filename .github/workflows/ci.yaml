@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  # Also run by docker.yaml before publishing
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv venv --python 3.13 && uv pip install -r requirements-dev.txt
+      - run: .venv/bin/ruff check
+      - run: .venv/bin/python -m pytest
+
+  chart:
+    runs-on: ubuntu-latest
+    env:
+      CHART: charts/get-crypto-prices
+    steps:
+      - uses: actions/checkout@v7
+      - run: helm lint "$CHART" --set redis.password=x
+      - name: Validate the manifests
+        run: |
+          mkdir rendered
+          helm template prices "$CHART" --set redis.password=x,coingecko.apiKey=x,ingress.enabled=true,autoscaling.enabled=true > rendered/all.yaml
+          helm template prices "$CHART" --set redis.enabled=false,redis.host=redis,redis.existingSecret=x > rendered/external-redis.yaml
+          docker run --rm -v "$PWD/rendered:/rendered:ro" ghcr.io/yannh/kubeconform:v0.8.0 -strict -summary /rendered
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t get-crypto-prices .
+      - run: docker run --rm get-crypto-prices python -c "import app"
